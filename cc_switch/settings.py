@@ -186,6 +186,21 @@ BRIDGE = {
     'POOL_MODE': os.environ.get('BRIDGE_POOL_MODE', '1') == '1',
     'POOL_COOLDOWN_SECONDS': int(os.environ.get('BRIDGE_POOL_COOLDOWN_SECONDS', '5')),
     'TIMEOUT_SECONDS': float(os.environ.get('BRIDGE_TIMEOUT_SECONDS', '600')),
+    'CONNECT_TIMEOUT_SECONDS': float(os.environ.get('BRIDGE_CONNECT_TIMEOUT_SECONDS', '20')),
+    # Shared keep-alive HTTP pool used by upstream, probe and quota requests.
+    'HTTP_MAX_CONNECTIONS': int(os.environ.get('BRIDGE_HTTP_MAX_CONNECTIONS', '256')),
+    'HTTP_MAX_KEEPALIVE': int(os.environ.get('BRIDGE_HTTP_MAX_KEEPALIVE', '64')),
+    'HTTP_KEEPALIVE_EXPIRY_SECONDS': float(os.environ.get('BRIDGE_HTTP_KEEPALIVE_EXPIRY_SECONDS', '90')),
+    # Quota refreshes run in the background instead of blocking a request.
+    'QUOTA_REFRESH_IN_BACKGROUND': os.environ.get('BRIDGE_QUOTA_REFRESH_IN_BACKGROUND', '1') == '1',
+    'QUOTA_CHECK_INTERVAL_SECONDS': float(os.environ.get('BRIDGE_QUOTA_CHECK_INTERVAL_SECONDS', '5')),
+    # Forward buffered stream bytes after this long instead of waiting for the
+    # first content event (reasoning models can be silent for tens of seconds).
+    'STREAM_PEEK_SECONDS': float(os.environ.get('BRIDGE_STREAM_PEEK_SECONDS', '2')),
+    # Stop failover after this many seconds so a bad pool cannot stall a request.
+    'MAX_FAILOVER_SECONDS': float(os.environ.get('BRIDGE_MAX_FAILOVER_SECONDS', '60')),
+    # Log per-request bridge timings (X-Bridge-Timing response header is always set).
+    'TIMING_LOG': os.environ.get('BRIDGE_TIMING_LOG', '0') == '1',
     # Reserve ratio per account: the last 5% of the quota is never consumed.
     'RESERVE_RATIO': os.environ.get('BRIDGE_RESERVE_RATIO', '0.05'),
     # Extra headroom on top of the reserve, protecting against stale headers.
@@ -208,6 +223,33 @@ BRIDGE = {
     ),
     'OFFICIAL_QUOTA_TTL_SECONDS': int(
         os.environ.get('BRIDGE_OFFICIAL_QUOTA_TTL_SECONDS', '60')
+    ),
+    # Pin one account (uuid) ahead of every other candidate while it is healthy.
+    # Empty disables pinning.
+    'PRIMARY_ACCOUNT_ID': os.environ.get('BRIDGE_PRIMARY_ACCOUNT_ID', ''),
+    # Opt-in: the pinned primary yields to the speed-ranked pool when it is much
+    # slower than the fastest healthy channel (keeps quality/affinity by default).
+    'PRIMARY_YIELD_ON_SLOW': os.environ.get('BRIDGE_PRIMARY_YIELD_ON_SLOW', '0') == '1',
+    'PRIMARY_YIELD_MIN_MS': float(os.environ.get('BRIDGE_PRIMARY_YIELD_MIN_MS', '15000')),
+    'PRIMARY_YIELD_RATIO': float(os.environ.get('BRIDGE_PRIMARY_YIELD_RATIO', '2.0')),
+    # Session affinity normally keeps a conversation on the account that produced
+    # its provider-bound encrypted state.  When that account is currently slow and
+    # a clearly faster healthy channel exists, affinity yields instead: switching
+    # costs one encrypted-content strip/retry, waiting costs minutes.
+    'AFFINITY_YIELD_ON_SLOW': os.environ.get('BRIDGE_AFFINITY_YIELD_ON_SLOW', '1') == '1',
+    # Bounded first-content wait ("stream watchdog"): if the selected channel is
+    # known to be degraded while a much faster healthy channel is available, stop
+    # waiting for its first content after a budget and fail over.  The budget is
+    # ``max(STREAM_FIRST_CONTENT_MIN_SECONDS, min(timeout, fastest_alt_ttft*factor))``.
+    # 0 disables the watchdog (pre-optimization behaviour: wait for the upstream).
+    'STREAM_FIRST_CONTENT_TIMEOUT_SECONDS': float(
+        os.environ.get('BRIDGE_STREAM_FIRST_CONTENT_TIMEOUT_SECONDS', '0')
+    ),
+    'STREAM_FIRST_CONTENT_FACTOR': float(
+        os.environ.get('BRIDGE_STREAM_FIRST_CONTENT_FACTOR', '2.0')
+    ),
+    'STREAM_FIRST_CONTENT_MIN_SECONDS': float(
+        os.environ.get('BRIDGE_STREAM_FIRST_CONTENT_MIN_SECONDS', '15')
     ),
     # Dynamic routing: score = cost + TTFT + speed + error rate.
     'ROUTING_MODE': os.environ.get('BRIDGE_ROUTING_MODE', 'dynamic'),
@@ -243,6 +285,11 @@ BRIDGE = {
     # to the real vendor provider id.
     'CC_SWITCH_BRIDGE_PROVIDER_ID': os.environ.get(
         'BRIDGE_CC_SWITCH_BRIDGE_PROVIDER_ID', ''
+    ),
+    # Attribution runs in a background worker; bounded retries keep it cheap.
+    'CC_SWITCH_MIRROR_RETRIES': int(os.environ.get('BRIDGE_CC_SWITCH_MIRROR_RETRIES', '4')),
+    'CC_SWITCH_MIRROR_RETRY_DELAY_SECONDS': float(
+        os.environ.get('BRIDGE_CC_SWITCH_MIRROR_RETRY_DELAY_SECONDS', '0.25')
     ),
 }
 

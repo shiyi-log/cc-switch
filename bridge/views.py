@@ -20,8 +20,9 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
 from .models import Account, RequestLog
-from .ccswitch import provider_api_key, reattribute_request
+from .ccswitch import enqueue_mirror, provider_api_key
 from .metrics import update_account_stats
+from .http_client import async_client, reset_async_client
 from .official import refresh_official_quotas
 from .probe import probe_account, refresh_stale_probes
 from .quotas import (
@@ -36,7 +37,9 @@ from .upstream import (
     SSEUsageParser,
     build_upstream_headers,
     calculate_cost,
+    looks_like_encrypted_content_error,
     prepare_codex_body,
+    strip_encrypted_content,
     upstream_url,
 )
 
@@ -47,6 +50,20 @@ RETRYABLE_STATUS = {401, 403, 408, 429, 500, 502, 503, 504}
 
 class StreamRejected(Exception):
     """Upstream started a stream but immediately reported a failure event."""
+
+
+# Conversations carry provider-bound ``encrypted_content`` blobs.  The bridge
+# keeps two small in-process caches (uvicorn runs with a single worker):
+#
+# * session -> account affinity, so a conversation keeps talking to the account
+#   that produced its encrypted state;
+# * sessions that already needed an encrypted-content strip, so later turns are
+#   stripped proactively instead of paying a failed attempt each time.
+_SESSION_AFFINITY_TTL = 1800.0
+_ENCRYPTED_SESSION_TTL = 3600.0
+_session_accounts: dict[str, tuple[str, float]] = {}
+_encrypted_sessions: dict[str, float] = {}
+
 HOP_BY_HOP = {
     "connection",
     "keep-alive",
@@ -62,8 +79,82 @@ HOP_BY_HOP = {
 
 
 # ---------------------------------------------------------------------------
+# Quota refresh (never on the request path)
+# ---------------------------------------------------------------------------
+_quota_refresh_task: asyncio.Task | None = None
+_next_quota_refresh_at = 0.0
+
+
+async def _refresh_quotas_now() -> None:
+    try:
+        await refresh_official_quotas()
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # pragma: no cover - defensive
+        logger.exception("official quota refresh failed")
+    try:
+        await refresh_stale_probes()
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # pragma: no cover - defensive
+        logger.exception("quota probe refresh failed")
+
+
+def _refresh_task_done(task: asyncio.Task) -> None:
+    global _quota_refresh_task
+    if _quota_refresh_task is task:
+        _quota_refresh_task = None
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:  # pragma: no cover - defensive
+        logger.warning("background quota refresh failed: %s", exc)
+
+
+def _refresh_quotas_background() -> None:
+    """Refresh stale quota data without blocking the request being routed.
+
+    A stale balance endpoint used to be awaited before every request (up to the
+    probe timeout, 8s by default, serialised by a lock).  The refreshers are
+    cheap when nothing is stale and routing falls back to the last known usage;
+    the next requests route before the refresh finishes.
+    """
+    global _quota_refresh_task, _next_quota_refresh_at
+    now = time.monotonic()
+    if now < _next_quota_refresh_at:
+        return
+    if _quota_refresh_task is not None and not _quota_refresh_task.done():
+        return
+    _next_quota_refresh_at = now + float(
+        settings.BRIDGE.get("QUOTA_CHECK_INTERVAL_SECONDS", 5)
+    )
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # pragma: no cover - no loop means no proxy request
+        return
+    _quota_refresh_task = loop.create_task(_refresh_quotas_now())
+    _quota_refresh_task.add_done_callback(_refresh_task_done)
+
+
+async def _refresh_quota_sources() -> None:
+    if settings.BRIDGE.get("QUOTA_REFRESH_IN_BACKGROUND", True):
+        _refresh_quotas_background()
+    else:  # tests / deterministic scenarios keep the synchronous behaviour
+        await _refresh_quotas_now()
+
+
+def _timing_header(timings: dict) -> str:
+    return ",".join(f"{name}={value:.1f}ms" for name, value in timings.items())
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def _looks_like_wedged_connector(exc: Exception) -> bool:
+    """True for the "all connection attempts failed" state of a stale client."""
+    return "all connection attempts failed" in str(exc).lower()
+
+
 def _error(status: int, error_type: str, message: str) -> JsonResponse:
     return JsonResponse(
         {"type": "error", "error": {"type": error_type, "message": message}}, status=status
@@ -119,6 +210,79 @@ def _protocols_for_path(path: str) -> list[str] | None:
     return None
 
 
+def _session_key(request) -> str:
+    """Stable per-conversation key used for account affinity."""
+    for header in ("session_id", "conversation_id"):
+        value = request.headers.get(header)
+        if value:
+            return f"{header}:{value}"
+    return ""
+
+
+def _prune_session_cache(cache: dict, now: float) -> None:
+    if len(cache) <= 512:
+        return
+    for key, value in list(cache.items()):
+        expires = value[1] if isinstance(value, tuple) else value
+        if expires < now:
+            cache.pop(key, None)
+
+
+def _session_preferred_account(session_key: str) -> str:
+    if not session_key:
+        return ""
+    entry = _session_accounts.get(session_key)
+    if not entry:
+        return ""
+    account_id, expires = entry
+    if expires < time.monotonic():
+        _session_accounts.pop(session_key, None)
+        return ""
+    return str(account_id)
+
+
+def _remember_session_account(session_key: str, account_id) -> None:
+    if not session_key:
+        return
+    now = time.monotonic()
+    _prune_session_cache(_session_accounts, now)
+    _session_accounts[session_key] = (str(account_id), now + _SESSION_AFFINITY_TTL)
+
+
+def _session_needs_strip(session_key: str) -> bool:
+    if not session_key:
+        return False
+    entry = _encrypted_sessions.get(session_key)
+    if not entry:
+        return False
+    if entry < time.monotonic():
+        _encrypted_sessions.pop(session_key, None)
+        return False
+    return True
+
+
+def _remember_encrypted_session(session_key: str) -> None:
+    if not session_key:
+        return
+    now = time.monotonic()
+    _prune_session_cache(_encrypted_sessions, now)
+    _encrypted_sessions[session_key] = now + _ENCRYPTED_SESSION_TTL
+
+
+def _strip_encrypted(payload: dict, body: bytes) -> tuple[bytes, dict, int]:
+    """Strip provider-bound encrypted content; returns (body, payload, removed)."""
+    stripped_body, removed = strip_encrypted_content(body)
+    if not removed:
+        return body, payload, 0
+    try:
+        stripped_payload = json.loads(stripped_body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body, payload, 0
+    if not isinstance(stripped_payload, dict):
+        return body, payload, 0
+    return stripped_body, stripped_payload, removed
+
+
 def _temp_block_model(account_id, model: str, seconds: int = 60) -> None:
     account = Account.objects.filter(pk=account_id).first()
     if account is None or not model:
@@ -148,6 +312,101 @@ def _block_model(account_id, model: str) -> None:
         account.save(update_fields=["blocked_models"])
 
 
+# ---------------------------------------------------------------------------
+# First-content watchdog (bounded wait on a known-slow channel)
+# ---------------------------------------------------------------------------
+def _recently_slow(account: Account, now=None) -> bool:
+    """True when the account was flagged slow within the penalty window."""
+    if not account.last_slow_at:
+        return False
+    penalty = int(settings.BRIDGE.get("SLOW_PENALTY_SECONDS", 600))
+    now = now or timezone.now()
+    return (now - account.last_slow_at).total_seconds() < penalty
+
+
+def _account_looks_slow(account: Account) -> bool:
+    """True when fresh measurements say the channel is currently degraded."""
+    if _recently_slow(account):
+        return True
+    slow_ttft = float(settings.BRIDGE.get("SLOW_TTFT_MS", 10000))
+    return bool(account.ewma_ttft_ms and account.ewma_ttft_ms > slow_ttft)
+
+
+def _mark_slow_now(account_id) -> None:
+    """Flag the account as recently slow so routing avoids it immediately."""
+    Account.objects.filter(pk=account_id).update(last_slow_at=timezone.now())
+
+
+async def _first_content_budget(
+    account: Account,
+    excluded_pks,
+    protocols: list[str] | None,
+    model: str,
+) -> float | None:
+    """Seconds to wait for the first content event before failing over.
+
+    The watchdog only applies when the selected account measurably looks slow
+    *and* a clearly faster healthy alternative is routable: a healthy request is
+    never aborted early and the last remaining candidate is never wasted.
+    ``None`` means "keep waiting for the upstream" (the pre-watchdog
+    behaviour); the disabled/non-applicable paths return before touching the
+    database.
+    """
+    timeout = float(settings.BRIDGE.get("STREAM_FIRST_CONTENT_TIMEOUT_SECONDS", 0) or 0)
+    if timeout <= 0:
+        return None
+    # Official Codex streams are buffered until completion; no watchdog there.
+    if account.protocol == Account.PROTOCOL_CODEX:
+        return None
+    if not _account_looks_slow(account):
+        return None
+
+    excluded = set(excluded_pks or ())
+    excluded.add(account.pk)
+    alternatives = await sync_to_async(available_accounts)(
+        protocols=protocols, model=model
+    )
+    fastest_alt = min(
+        (
+            float(alternative.ewma_ttft_ms)
+            for alternative in alternatives
+            if alternative.pk not in excluded
+            and alternative.stats_samples
+            and alternative.ewma_ttft_ms
+        ),
+        default=None,
+    )
+    if not fastest_alt or fastest_alt <= 0:
+        # No measured healthy alternative: waiting is the only safe option.
+        return None
+
+    current = float(account.ewma_ttft_ms) if account.ewma_ttft_ms else None
+    factor = float(settings.BRIDGE.get("STREAM_FIRST_CONTENT_FACTOR", 2.0))
+    recent_slow = _recently_slow(account)
+    if current is not None:
+        if current <= fastest_alt:
+            return None
+        # "Clearly slower": several times the best alternative, or a fresh
+        # slow marker (the EWMA may be stale/missing after a bad spike).
+        if current <= fastest_alt * factor and not recent_slow:
+            return None
+    elif not recent_slow:
+        return None
+
+    floor = float(settings.BRIDGE.get("STREAM_FIRST_CONTENT_MIN_SECONDS", 15))
+    budget = max(floor, min(timeout, (fastest_alt / 1000.0) * factor))
+    if budget <= 0:
+        return None
+    logger.info(
+        "first-content watchdog for %s: budget %.2fs (ewma %sms, fastest alternative %sms)",
+        account.name,
+        budget,
+        f"{current:.0f}" if current else "?",
+        f"{fastest_alt:.0f}",
+    )
+    return budget
+
+
 def _extract_error_message(content: bytes) -> str:
     try:
         payload = json.loads(content)
@@ -169,11 +428,12 @@ def _copy_headers(response: httpx.Response) -> dict[str, str]:
     }
 
 
-async def _close(client: httpx.AsyncClient, response: httpx.Response) -> None:
+async def _close(response: httpx.Response) -> None:
+    """Return an upstream response's connection to the shared pool."""
     try:
         await response.aclose()
-    finally:
-        await client.aclose()
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("failed to close upstream response", exc_info=True)
 
 
 def _log_request(**fields) -> None:
@@ -184,13 +444,19 @@ def _log_request(**fields) -> None:
         fields.setdefault("tier", account.tier)
         fields.setdefault("base_url", account.base_url)
     RequestLog.objects.create(**fields)
-    if account is not None:
-        reattribute_request(
-            account=account,
+    status_code = fields.get("status_code")
+    # Only client-visible successes belong in CC Switch's usage statistics, and
+    # the SQLite attribution runs in a worker thread: polling CC Switch's DB on
+    # the request thread used to add up to 4s per attempt (and per log write).
+    if account is None or status_code is None or status_code >= 400:
+        return
+    try:
+        enqueue_mirror(
+            account,
             request_id=fields.get("request_id", ""),
             path=fields.get("path", ""),
             model=fields.get("model", ""),
-            status_code=fields.get("status_code"),
+            status_code=status_code,
             error_message=fields.get("blocked_reason", ""),
             input_tokens=fields.get("input_tokens", 0),
             output_tokens=fields.get("output_tokens", 0),
@@ -199,6 +465,8 @@ def _log_request(**fields) -> None:
             ttft_ms=fields.get("ttft_ms"),
             created_at=int(time.time()),
         )
+    except Exception:  # pragma: no cover - defensive
+        logger.exception("failed to enqueue CC Switch mirror")
 
 
 async def _record(
@@ -215,10 +483,10 @@ async def _record(
 ) -> None:
     usage = usage or {}
     duration_ms = int((time.monotonic() - started) * 1000)
-    ttft = int(ttft_ms) if ttft_ms is not None else duration_ms
+    ttft = int(ttft_ms) if ttft_ms is not None else None
     output_tokens = int(usage.get("output_tokens") or 0)
     tps = None
-    if output_tokens and duration_ms > ttft:
+    if output_tokens and ttft is not None and duration_ms > ttft:
         tps = output_tokens / max(0.001, (duration_ms - ttft) / 1000.0)
     cost = await sync_to_async(calculate_cost)(model, usage)
     if cost is None and account.quota_mode == Account.QUOTA_BUDGET:
@@ -261,16 +529,20 @@ async def _record(
     )
 
 
-async def _send(account: Account, request, body: bytes, path: str):
-    timeout = httpx.Timeout(float(settings.BRIDGE.get("TIMEOUT_SECONDS", 600)), connect=20.0)
-    client = httpx.AsyncClient(timeout=timeout)
+async def _send(account: Account, request, body: bytes, path: str) -> httpx.Response:
+    client = async_client()
     url = upstream_url(account, path)
     if request.META.get("QUERY_STRING"):
         url = f"{url}?{request.META['QUERY_STRING']}"
     headers = build_upstream_headers(account, request.headers)
-    upstream_request = client.build_request(request.method, url, headers=headers, content=body)
-    response = await client.send(upstream_request, stream=True)
-    return client, response
+    timeout = httpx.Timeout(
+        float(settings.BRIDGE.get("TIMEOUT_SECONDS", 600)),
+        connect=float(settings.BRIDGE.get("CONNECT_TIMEOUT_SECONDS", 20)),
+    )
+    upstream_request = client.build_request(
+        request.method, url, headers=headers, content=body, timeout=timeout
+    )
+    return await client.send(upstream_request, stream=True)
 
 
 # ---------------------------------------------------------------------------
@@ -301,13 +573,35 @@ async def proxy(request, path: str):
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
     started = time.monotonic()
     path_only = f"/v1/{path}"
+    session_key = _session_key(request)
 
-    # Keep both quota sources fresh before routing.
-    await refresh_official_quotas()
-    await refresh_stale_probes()
+    # A conversation that already lost its encrypted reasoning history keeps
+    # sending the same unverifiable blobs; strip them up front for later turns.
+    encrypted_stripped = False
+    if _session_needs_strip(session_key):
+        body, payload, stripped = _strip_encrypted(payload, body)
+        if stripped:
+            encrypted_stripped = True
+            model = str(payload.get("model") or model)
+            logger.info(
+                "proactively stripped %s encrypted content item(s) for session %s",
+                stripped,
+                session_key,
+            )
+
+    # Refresh quota sources in the background; routing uses the last known
+    # values so a stale balance endpoint can no longer block a request.
+    await _refresh_quota_sources()
+    timings: dict[str, float] = {
+        "prep": round((time.monotonic() - started) * 1000.0, 1)
+    }
 
     max_attempts = max(1, int(settings.BRIDGE.get("MAX_ATTEMPTS", 3)))
     round_delay = float(settings.BRIDGE.get("RETRY_ROUND_DELAY", 0.5))
+    failover_budget = float(settings.BRIDGE.get("MAX_FAILOVER_SECONDS", 60))
+    failover_deadline = (
+        time.monotonic() + failover_budget if failover_budget > 0 else None
+    )
     attempts = 0
     round_no = 0
     forced_ignore_cooldown = False
@@ -332,11 +626,28 @@ async def proxy(request, path: str):
     last_error_type = "application/json"
 
     while attempts < max_attempts:
+        if (
+            attempts
+            and failover_deadline is not None
+            and time.monotonic() >= failover_deadline
+        ):
+            logger.warning(
+                "failover budget %.0fs exhausted for %s after %s attempt(s)",
+                failover_budget,
+                request_id,
+                attempts,
+            )
+            break
+        reserve_started = time.monotonic()
         account = await sync_to_async(reserve_next_account)(
             round_excluded | always_excluded,
             protocols=protocols,
             model=model,
             ignore_cooldown=round_no > 0,
+            preferred_account_id=_session_preferred_account(session_key),
+        )
+        timings.setdefault(
+            "reserve", round((time.monotonic() - reserve_started) * 1000.0, 1)
         )
         if account is None:
             if attempts == 0 and not forced_ignore_cooldown:
@@ -351,7 +662,10 @@ async def proxy(request, path: str):
             # global attempt budget is exhausted. Quota-exhausted accounts are
             # still filtered out, so this cannot loop forever on dead quota.
             remaining = await sync_to_async(available_accounts)(
-                protocols=protocols, model=model, ignore_cooldown=True
+                protocols=protocols,
+                model=model,
+                ignore_cooldown=True,
+                preferred_account_id=_session_preferred_account(session_key),
             )
             if not remaining:
                 break
@@ -374,11 +688,19 @@ async def proxy(request, path: str):
             forward_body = body
             if account.protocol == Account.PROTOCOL_CODEX:
                 forward_body = prepare_codex_body(body)
+            send_started = time.monotonic()
             try:
-                client, response = await _send(account, request, forward_body, path_only)
+                response = await _send(account, request, forward_body, path_only)
             except Exception as exc:  # noqa: BLE001 - network failures are retried
                 logger.warning("upstream request failed for %s: %s", account.name, exc)
                 last_error_message = str(exc)
+                if _looks_like_wedged_connector(exc):
+                    # The pooled client (not the upstream) is broken; recreate it
+                    # so the next attempt/request can actually connect again.
+                    try:
+                        await reset_async_client(str(exc))
+                    except Exception:  # pragma: no cover - defensive
+                        logger.exception("failed to reset shared HTTP client")
                 if account.protocol != Account.PROTOCOL_CODEX:
                     await sync_to_async(mark_failure)(account.pk, str(exc))
                 await sync_to_async(_log_request)(
@@ -391,16 +713,26 @@ async def proxy(request, path: str):
                 )
                 continue
 
+            timings.setdefault(
+                "upstream", round((time.monotonic() - send_started) * 1000.0, 1)
+            )
             try:
                 await sync_to_async(apply_header_usage)(account, response.headers)
             except Exception:  # pragma: no cover - defensive
                 logger.exception("failed to persist quota headers")
 
             if response.status_code < 400:
+                # Bounded first-content wait when this account is known-slow and
+                # a clearly faster healthy alternative is routable right now.
+                first_content_budget = await _first_content_budget(
+                    account,
+                    round_excluded | always_excluded | {account.pk},
+                    protocols,
+                    model,
+                )
                 try:
                     result = await _success(
                         account,
-                        client,
                         response,
                         request,
                         path_only,
@@ -408,10 +740,36 @@ async def proxy(request, path: str):
                         model,
                         started,
                         wants_stream,
+                        timings,
+                        first_content_budget=first_content_budget,
                     )
                 except StreamRejected as exc:
                     last_error_message = str(exc)
                     last_error_status = 502
+                    if (
+                        not encrypted_stripped
+                        and looks_like_encrypted_content_error(last_error_message)
+                    ):
+                        new_body, new_payload, removed = _strip_encrypted(payload, body)
+                        if removed:
+                            body, payload = new_body, new_payload
+                            encrypted_stripped = True
+                            _remember_encrypted_session(session_key)
+                            round_excluded.discard(account.pk)
+                            logger.warning(
+                                "stripped %s encrypted content item(s) after %s rejection; retrying",
+                                removed,
+                                account.name,
+                            )
+                            await sync_to_async(_log_request)(
+                                account=account,
+                                request_id=request_id,
+                                path=path_only,
+                                model=model,
+                                status_code=502,
+                                blocked_reason=f"stripped encrypted content: {last_error_message}",
+                            )
+                            continue
                     if account.protocol == Account.PROTOCOL_CODEX:
                         # Official overload: stop paying the failed peek on every
                         # new request for a short while, then try it again.
@@ -436,6 +794,7 @@ async def proxy(request, path: str):
                     )
                     continue
                 # Streaming responses release the account in their generator.
+                _remember_session_account(session_key, account.pk)
                 handed_off = isinstance(result, StreamingHttpResponse)
                 return result
 
@@ -450,7 +809,7 @@ async def proxy(request, path: str):
                     content[:1500].decode("utf-8", "replace"),
                 )
             last_error_message = message
-            await _close(client, response)
+            await _close(response)
 
             model_unavailable = status_code == 404 and "model" in message.lower()
             if model_unavailable and model:
@@ -461,6 +820,36 @@ async def proxy(request, path: str):
             last_error_status = status_code
             last_error_content = content
             last_error_type = response.headers.get("content-type", "application/json")
+
+            # Provider-bound encrypted state that this account cannot verify:
+            # drop the blobs and retry instead of walking the whole failover
+            # chain with the same poisoned conversation.
+            if (
+                retryable
+                and not encrypted_stripped
+                and looks_like_encrypted_content_error(message)
+            ):
+                new_body, new_payload, removed = _strip_encrypted(payload, body)
+                if removed:
+                    body, payload = new_body, new_payload
+                    encrypted_stripped = True
+                    _remember_encrypted_session(session_key)
+                    round_excluded.discard(account.pk)
+                    logger.warning(
+                        "stripped %s encrypted content item(s) after %s rejection; retrying",
+                        removed,
+                        account.name,
+                    )
+                    await sync_to_async(_log_request)(
+                        account=account,
+                        request_id=request_id,
+                        path=path_only,
+                        model=model,
+                        status_code=status_code,
+                        blocked_reason=f"stripped encrypted content: {message}",
+                    )
+                    continue
+
             if retryable and account.protocol != Account.PROTOCOL_CODEX:
                 await sync_to_async(mark_failure)(account.pk, message, status_code)
             await sync_to_async(_log_request)(
@@ -474,6 +863,8 @@ async def proxy(request, path: str):
 
             if not retryable:
                 headers = _copy_headers(response)
+                if timings:
+                    headers["X-Bridge-Timing"] = _timing_header(timings)
                 return HttpResponse(
                     content,
                     status=status_code,
@@ -485,10 +876,12 @@ async def proxy(request, path: str):
                 await sync_to_async(release_account)(account.pk)
 
     if last_error_status is not None and last_error_content:
+        headers = {"X-Bridge-Timing": _timing_header(timings)} if timings else {}
         return HttpResponse(
             last_error_content,
             status=last_error_status,
             content_type=last_error_type,
+            headers=headers,
         )
 
     account_query = Account.objects.filter(enabled=True)
@@ -524,18 +917,113 @@ async def proxy(request, path: str):
     )
 
 
-async def _peek_stream(parser: SSEUsageParser, response, timeout: float = 20.0):
-    """Read until first content event or an immediate failure event."""
+def _discard_peek_task(task: asyncio.Task | None) -> None:
+    """Cancel or reap a pending ``anext`` task without leaking its exception."""
+    if task is None:
+        return
+    if task.done():
+        if not task.cancelled():
+            task.exception()  # mark a stored exception as retrieved
+        return
+    task.cancel()
+
+
+def _resume_stream(iterator, pending: asyncio.Task | None):
+    """Continue a stream after the peek window expired with a read in flight.
+
+    The in-flight ``anext`` is deliberately left *pending*: cancelling it would
+    close httpx's async byte stream and silently truncate the response (the
+    client got a 200 with a prelude and premature EOF, and Codex retried the
+    whole request).  The wrapper drains that read first, then keeps iterating
+    normally.  ``None`` means no read was in flight, so the original iterator is
+    returned untouched.
+    """
+    if pending is None:
+        return iterator
+
+    async def resumed():
+        try:
+            try:
+                chunk = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                if pending.cancelled():
+                    return
+                raise
+            except StopAsyncIteration:
+                return
+            except Exception:  # noqa: BLE001 - upstream error ends the stream
+                logger.debug("pending peek read failed", exc_info=True)
+                return
+            if chunk is not None:
+                yield chunk
+            async for chunk in iterator:
+                yield chunk
+        finally:
+            # Caller stopped early (client disconnect): don't leave a read open.
+            _discard_peek_task(pending)
+
+    return resumed()
+
+
+async def _peek_stream(
+    parser: SSEUsageParser,
+    response,
+    timeout: float | None = None,
+    content_deadline: float | None = None,
+):
+    """Buffer briefly to catch immediate failures, then start forwarding.
+
+    The bridge used to keep reading until a *content* event showed up, which
+    could hold reasoning/keepalive events for up to 20s even though the upstream
+    was already streaming.  Now bytes are forwarded after a short configurable
+    window (``BRIDGE_STREAM_PEEK_SECONDS``), still catching errors that arrive
+    immediately at the start of the stream.
+
+    ``content_deadline`` (first-content watchdog) is an absolute ``loop.time()``
+    value: buffer until the first *content* event or that deadline, whichever
+    comes first.  Reaching the deadline without any content returns
+    ``rejected=True`` so the caller can fail over to a faster account.  Error
+    and end-of-stream events still short-circuit immediately.
+
+    A read that is still in flight when either deadline expires is never
+    cancelled for the forwarding path: it is handed to the returned iterator,
+    which drains it before continuing, so no upstream bytes are lost. Watchdog
+    rejection and error/end paths may cancel the read (the response is closed
+    anyway).
+    """
+    if timeout is None:
+        timeout = float(settings.BRIDGE.get("STREAM_PEEK_SECONDS", 2.0))
     buffered: list[bytes] = []
     total = 0
     iterator = response.aiter_bytes()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, timeout)
+    watchdog = content_deadline is not None
     while True:
+        remaining = (content_deadline if watchdog else deadline) - loop.time()
+        if remaining <= 0:
+            if watchdog:
+                # Budget exhausted without first content: fail over.
+                return buffered, False, parser.first_content_at is None, iterator
+            return buffered, False, bool(parser.error_message), iterator
+        # Keep the in-flight read as a task: a bare ``wait_for`` would cancel it
+        # and close the response stream, losing everything the upstream had not
+        # sent yet.
+        pending = asyncio.ensure_future(iterator.__anext__())
         try:
-            chunk = await asyncio.wait_for(iterator.__anext__(), timeout)
+            chunk = await asyncio.wait_for(asyncio.shield(pending), remaining)
         except StopAsyncIteration:
             return buffered, True, bool(parser.error_message), iterator
         except asyncio.TimeoutError:
-            return buffered, False, bool(parser.error_message), iterator
+            if watchdog:
+                _discard_peek_task(pending)
+                return buffered, False, parser.first_content_at is None, iterator
+            return buffered, False, bool(parser.error_message), _resume_stream(
+                iterator, pending
+            )
+        except asyncio.CancelledError:
+            _discard_peek_task(pending)
+            raise
         parser.feed(chunk)
         buffered.append(chunk)
         total += len(chunk)
@@ -592,7 +1080,6 @@ async def _buffer_stream(
 
 async def _finalize_stream(
     account,
-    client,
     response,
     request_id,
     path,
@@ -604,20 +1091,30 @@ async def _finalize_stream(
     completed=True,
 ):
     try:
-        await _close(client, response)
+        await _close(response)
         reason = ""
         final_status = status_code
-        if (
-            account.protocol == Account.PROTOCOL_CODEX
-            and not completed
-            and not usage
-        ):
-            # Official capacity errors look like a truncated stream with no
-            # usage. Bench it briefly (pool cooldown ~5s) so an immediate retry
-            # falls back to third parties, while the next new request still
-            # tries the official account first.
-            final_status = 502
+        if not completed:
+            # The upstream closed the stream without a ``response.completed``
+            # event.  Record it for diagnosis even when the client already got
+            # a 200 (a third-party relay can truncate mid-stream); official
+            # capacity errors additionally fail the request so the next one
+            # falls back to third parties.
             reason = "stream ended before completion"
+            if account.protocol == Account.PROTOCOL_CODEX and not usage:
+                # Official capacity errors look like a truncated stream with no
+                # usage. Bench it briefly (pool cooldown ~5s) so an immediate
+                # retry falls back to third parties, while the next new request
+                # still tries the official account first.
+                final_status = 502
+            else:
+                logger.warning(
+                    "upstream stream for %s ended before response.completed "
+                    "(request %s, model %s)",
+                    account.name,
+                    request_id,
+                    model,
+                )
         await _record(
             account,
             request_id=request_id,
@@ -638,10 +1135,28 @@ async def _finalize_stream(
 
 
 async def _success(
-    account, client, response, request, path, request_id, model, started, wants_stream=False
+    account,
+    response,
+    request,
+    path,
+    request_id,
+    model,
+    started,
+    wants_stream=False,
+    timings: dict | None = None,
+    first_content_budget: float | None = None,
 ):
     content_type = response.headers.get("content-type", "application/json")
+    upstream_is_sse = "text/event-stream" in content_type.lower()
     headers = _copy_headers(response)
+    timings = timings if timings is not None else {}
+
+    def finish(result):
+        if timings:
+            result["X-Bridge-Timing"] = _timing_header(timings)
+            if settings.BRIDGE.get("TIMING_LOG"):
+                logger.info("bridge timing %s: %s", request_id, _timing_header(timings))
+        return result
 
     # Official Codex returns SSE with an application/json content-type.
     is_stream = wants_stream or "text/event-stream" in content_type
@@ -651,9 +1166,13 @@ async def _success(
         # on another provider before anything reaches Codex.
         content_type = "text/event-stream"
         parser = SSEUsageParser()
+        buffer_started = time.monotonic()
         body, iterator, ended = await _buffer_stream(parser, response)
+        timings.setdefault(
+            "official_buffer", round((time.monotonic() - buffer_started) * 1000.0, 1)
+        )
         if parser.error_message or not parser.completed:
-            await _close(client, response)
+            await _close(response)
             raise StreamRejected(
                 parser.error_message or "official stream ended before completion"
             )
@@ -677,7 +1196,7 @@ async def _success(
                 if body:
                     yield body
             finally:
-                await _close(client, response)
+                await _close(response)
                 await sync_to_async(release_account)(account.pk)
 
         streaming = StreamingHttpResponse(
@@ -686,20 +1205,57 @@ async def _success(
         for key, value in headers.items():
             streaming[key] = value
         streaming["X-Accel-Buffering"] = "no"
-        return streaming
+        return finish(streaming)
 
     if is_stream:
         content_type = "text/event-stream"
         parser = SSEUsageParser()
-        buffered, ended, rejected, iterator = await _peek_stream(parser, response)
+        peek_started = time.monotonic()
+        content_deadline = None
+        if first_content_budget is not None and first_content_budget > 0:
+            content_deadline = (
+                asyncio.get_running_loop().time() + float(first_content_budget)
+            )
+        buffered, ended, rejected, iterator = await _peek_stream(
+            parser, response, content_deadline=content_deadline
+        )
+        timings.setdefault(
+            "peek", round((time.monotonic() - peek_started) * 1000.0, 1)
+        )
+        if (
+            content_deadline is not None
+            and rejected
+            and not parser.error_message
+            and parser.first_content_at is None
+            and not ended
+        ):
+            # The channel proved too slow and a clearly faster healthy channel
+            # is available: abandon this attempt and let the failover loop pick
+            # the next account instead of holding the client for minutes.
+            await _close(response)
+            await sync_to_async(_mark_slow_now)(account.pk)
+            raise StreamRejected(
+                f"no first content within {float(first_content_budget):.2f}s budget"
+            )
         incomplete_official = (
             account.protocol == Account.PROTOCOL_CODEX
             and ended
             and not parser.completed
             and parser.first_content_at is None
         )
-        if rejected or incomplete_official:
-            await _close(client, response)
+        # Third-party relay died before emitting any content: nothing useful
+        # reached the client yet, so retry on another account instead of
+        # forwarding a truncated stream.
+        incomplete_third_party = (
+            account.protocol == Account.PROTOCOL_OPENAI
+            and upstream_is_sse
+            and ended
+            and not parser.completed
+            and parser.first_content_at is None
+            and not parser.error_message
+        )
+        if rejected or incomplete_official or incomplete_third_party:
+            await _close(response)
             raise StreamRejected(
                 parser.error_message or "upstream stream ended before completion"
             )
@@ -720,7 +1276,6 @@ async def _success(
                 asyncio.create_task(
                     _finalize_stream(
                         account,
-                        client,
                         response,
                         request_id,
                         path,
@@ -739,11 +1294,11 @@ async def _success(
         for key, value in headers.items():
             streaming[key] = value
         streaming["X-Accel-Buffering"] = "no"
-        return streaming
+        return finish(streaming)
 
     content = await response.aread()
     status_code = response.status_code
-    await _close(client, response)
+    await _close(response)
     usage: dict = {}
     try:
         data = json.loads(content)
@@ -761,7 +1316,11 @@ async def _success(
         usage=usage,
         started=started,
     )
-    return HttpResponse(content, status=status_code, content_type=content_type, headers=headers)
+    return finish(
+        HttpResponse(
+            content, status=status_code, content_type=content_type, headers=headers
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

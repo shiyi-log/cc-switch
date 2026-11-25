@@ -188,12 +188,76 @@ def record_probe_usage(
 # ---------------------------------------------------------------------------
 # Selection
 # ---------------------------------------------------------------------------
+def _recently_slow(account: Account, now: datetime) -> bool:
+    """True while the account still carries a slow-request penalty."""
+    if not account.last_slow_at:
+        return False
+    penalty = int(settings.BRIDGE.get("SLOW_PENALTY_SECONDS", 600))
+    return (now - account.last_slow_at).total_seconds() < penalty
+
+
+def _fastest_alternative_ttft(account: Account, alternatives: list[Account]) -> float | None:
+    """Smallest measured TTFT among the other accounts, or ``None`` when unmeasured."""
+    samples = [
+        float(candidate.ewma_ttft_ms)
+        for candidate in alternatives
+        if candidate.pk != account.pk
+        and candidate.stats_samples
+        and candidate.ewma_ttft_ms
+    ]
+    return min(samples) if samples else None
+
+
+def _is_degraded_vs(account: Account, alternatives: list[Account], now: datetime) -> bool:
+    """True when ``account`` is clearly slower than a healthy alternative.
+
+    Two triggers: a known EWMA far above the fastest alternative (the original
+    primary-yield rule), or a recent slow-request marker while the EWMA is
+    missing/expired.  A measured faster alternative must exist either way, so a
+    degraded channel is never skipped for an equally slow pool.
+    """
+    fastest = _fastest_alternative_ttft(account, alternatives)
+    if fastest is None:
+        return False
+    current = account.ewma_ttft_ms or None
+    if not current:
+        return _recently_slow(account, now)
+    grace = float(settings.BRIDGE.get("PRIMARY_YIELD_MIN_MS", 15000))
+    ratio = float(settings.BRIDGE.get("PRIMARY_YIELD_RATIO", 2.0))
+    return float(current) > max(grace, fastest * ratio)
+
+
+def _yield_reason(account: Account) -> str:
+    """Human-readable reason for routing logs (only used for degraded accounts)."""
+    if account.ewma_ttft_ms:
+        return f"ewma ttft {float(account.ewma_ttft_ms):.0f}ms"
+    return "recently slow"
+
+
+def _primary_should_yield(
+    primary: Account, alternatives: list[Account], now: datetime | None = None
+) -> bool:
+    """True when the pinned primary is far slower than the healthy pool.
+
+    The pin (``BRIDGE_PRIMARY_ACCOUNT_ID``) exists to keep a preferred channel
+    and its provider-bound encrypted conversation state first.  Opt-in
+    ``BRIDGE_PRIMARY_YIELD_ON_SLOW`` turns it into "prefer while healthy": when
+    the primary is several times slower than the best alternative -- or marked
+    recently slow while its EWMA is missing/expired and faster channels exist --
+    the pin yields for the request and the normal speed-ranked pool decides.
+    """
+    if not settings.BRIDGE.get("PRIMARY_YIELD_ON_SLOW", False):
+        return False
+    return _is_degraded_vs(primary, alternatives, now or timezone.now())
+
+
 def _candidates(
     accounts: list[Account],
     now: datetime,
     protocols: list[str] | None = None,
     model: str = "",
     ignore_cooldown: bool = False,
+    preferred_account_id: str = "",
 ) -> list[Account]:
     if protocols:
         accounts = [account for account in accounts if account.protocol in protocols]
@@ -208,17 +272,43 @@ def _candidates(
     available = [
         account for account in accounts if account.is_available(now, ignore_cooldown)
     ]
+    # Near its hard reserve line a large parallel burst can outrun the 60s (now
+    # 20s) quota refresh and consume the protected tail.  Serialize requests on
+    # such accounts so at most one in-flight request can push them over.
+    burst_guard = Decimal("0.03")
+    guardable = {Account.TIER_OFFICIAL}
+    available = [
+        account
+        for account in available
+        if not (
+            account.tier in guardable
+            and account.quota_limit() > 0
+            and account.utilization() >= account.quota_limit() - burst_guard
+            and account.inflight > 0
+        )
+    ]
     from .metrics import pick_account, rank_accounts
 
-    official = [a for a in available if a.tier == Account.TIER_OFFICIAL]
-    third_party = [a for a in available if a.tier == Account.TIER_THIRD_PARTY]
-    penalty = int(settings.BRIDGE.get("SLOW_PENALTY_SECONDS", 600))
+    # A configured primary account is pinned ahead of every other candidate,
+    # including official accounts, for as long as it is available. Slow-request
+    # penalties apply to the normal pool only, so the primary really goes first.
+    primary_id = str(settings.BRIDGE.get("PRIMARY_ACCOUNT_ID") or "").strip()
+    primary = [a for a in available if primary_id and str(a.pk) == primary_id]
+    rest = [a for a in available if not primary or a.pk != primary[0].pk]
+    if primary and _primary_should_yield(primary[0], rest, now):
+        logger.info(
+            "primary %s yields to faster channels (%s)",
+            primary[0].name,
+            _yield_reason(primary[0]),
+        )
+        primary = []
+        rest = available
+
+    official = [a for a in rest if a.tier == Account.TIER_OFFICIAL]
+    third_party = [a for a in rest if a.tier == Account.TIER_THIRD_PARTY]
 
     def recently_slow(account: Account) -> bool:
-        return bool(
-            account.last_slow_at
-            and (now - account.last_slow_at).total_seconds() < penalty
-        )
+        return _recently_slow(account, now)
 
     third_healthy = [a for a in third_party if not recently_slow(a)]
     third_slow = [a for a in third_party if recently_slow(a)]
@@ -235,13 +325,47 @@ def _candidates(
             return ranked
         return [chosen] + [a for a in ranked if a.pk != chosen.pk]
 
-    # Speed-first: all third-party channels compete in one pool.
-    return (
-        order(official_active)
+    # Pinned primary first; then official accounts (until their soft reserve),
+    # then the speed-ranked third-party pool, then official fallback.
+    ordered = (
+        order(primary)
+        + order(official_active)
         + order(third_healthy)
         + order(third_slow)
         + order(official_fallback)
     )
+    # Session affinity: keep an ongoing conversation on the account that served
+    # it before, so provider-bound encrypted state stays verifiable.  An
+    # available pinned primary still owns the first slot: affinity only reorders
+    # the candidates behind it, otherwise conversations that once drifted to a
+    # fallback channel would keep overriding the configured priority forever.
+    # A sticky account that is currently degraded is the exception: promoting it
+    # would undo the speed ranking (and a primary that just yielded), so affinity
+    # yields and the account keeps its normal speed-ranked position.
+    preferred_id = str(preferred_account_id or "").strip()
+    if preferred_id:
+        start = 0
+        if primary and str(primary[0].pk) != preferred_id:
+            start = 1
+        for index in range(start, len(ordered)):
+            if str(ordered[index].pk) == preferred_id:
+                if index != start:
+                    sticky = ordered[index]
+                    alternatives = [a for a in ordered if a.pk != sticky.pk]
+                    if (
+                        start == 0
+                        and settings.BRIDGE.get("AFFINITY_YIELD_ON_SLOW", True)
+                        and _is_degraded_vs(sticky, alternatives, now)
+                    ):
+                        logger.info(
+                            "session affinity on %s yields to faster channels (%s)",
+                            sticky.name,
+                            _yield_reason(sticky),
+                        )
+                    else:
+                        ordered.insert(start, ordered.pop(index))
+                break
+    return ordered
 
 
 def available_accounts(
@@ -249,12 +373,15 @@ def available_accounts(
     protocols: list[str] | None = None,
     model: str = "",
     ignore_cooldown: bool = False,
+    preferred_account_id: str = "",
 ) -> list[Account]:
     now = now or timezone.now()
     accounts = list(
         Account.objects.filter(enabled=True).prefetch_related("windows").order_by("priority", "name")
     )
-    return _candidates(accounts, now, protocols, model, ignore_cooldown)
+    return _candidates(
+        accounts, now, protocols, model, ignore_cooldown, preferred_account_id
+    )
 
 
 def reserve_next_account(
@@ -263,6 +390,7 @@ def reserve_next_account(
     protocols: list[str] | None = None,
     model: str = "",
     ignore_cooldown: bool = False,
+    preferred_account_id: str = "",
 ) -> Account | None:
     """Atomically pick the best account and bump its in-flight counter."""
     now = now or timezone.now()
@@ -274,7 +402,9 @@ def reserve_next_account(
         accounts = list(queryset.prefetch_related("windows").order_by("priority", "name"))
         candidates = [
             a
-            for a in _candidates(accounts, now, protocols, model, ignore_cooldown)
+            for a in _candidates(
+                accounts, now, protocols, model, ignore_cooldown, preferred_account_id
+            )
             if a.pk not in excluded
         ]
         if not candidates:

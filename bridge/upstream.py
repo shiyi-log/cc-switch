@@ -56,6 +56,85 @@ def prepare_codex_body(body: bytes) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
+# Codex runs the Responses API with ``store=false`` and carries its hidden
+# reasoning/agent state in ``encrypted_content`` blobs.  Those blobs are bound
+# to the account that produced them, so a conversation routed to a different
+# account fails with "encrypted content could not be verified".  These markers
+# cover the upstream wordings seen so far (OpenAI, sub2api, third-party relays).
+ENCRYPTED_CONTENT_MARKERS = (
+    "encrypted content",
+    "encrypted_content",
+    "encrypted continuation",
+    "encrypted reasoning",
+    "hydration failed",
+)
+
+
+def looks_like_encrypted_content_error(message: str) -> bool:
+    """True when an upstream error is an unverifiable encrypted-content blob."""
+    text = (message or "").lower()
+    return bool(text) and any(marker in text for marker in ENCRYPTED_CONTENT_MARKERS)
+
+
+def strip_encrypted_content(body: bytes) -> tuple[bytes, int]:
+    """Drop provider-bound encrypted blobs so another account can take over.
+
+    Returns the rewritten body (or the original when nothing was stripped) and
+    the number of removed blobs.  Reasoning items whose only payload is the
+    encrypted blob are removed entirely; agent messages keep their visible
+    content parts.
+    """
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body, 0
+    if not isinstance(payload, dict):
+        return body, 0
+
+    removed = 0
+
+    def clean_part(part):
+        nonlocal removed
+        if not isinstance(part, dict):
+            return part
+        part_type = str(part.get("type") or "").lower()
+        if "encrypted" in part_type:
+            removed += 1
+            return None
+        return part
+
+    def clean_item(item):
+        nonlocal removed
+        if not isinstance(item, dict):
+            return item
+        item_type = str(item.get("type") or "").lower()
+        has_blob = "encrypted_content" in item
+        if has_blob:
+            removed += 1
+            if item_type == "reasoning":
+                # Nothing left to send without the encrypted payload.
+                return None
+            item = {key: value for key, value in item.items() if key != "encrypted_content"}
+        content = item.get("content")
+        if isinstance(content, list):
+            item["content"] = [
+                part for part in (clean_part(part) for part in content) if part is not None
+            ]
+        return item
+
+    items = payload.get("input")
+    if isinstance(items, list):
+        payload["input"] = [
+            item for item in (clean_item(item) for item in items) if item is not None
+        ]
+    if payload.pop("encrypted_content", None) is not None:
+        removed += 1
+
+    if not removed:
+        return body, 0
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8"), removed
+
+
 def build_upstream_headers(account: Account, incoming) -> dict[str, str]:
     """Copy the client headers that matter and swap in the account credentials."""
     if account.protocol == Account.PROTOCOL_CODEX:

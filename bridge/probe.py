@@ -20,15 +20,20 @@ from __future__ import annotations
 import asyncio
 import logging
 
-import httpx
 from asgiref.sync import sync_to_async
 from django.conf import settings
 
+from .http_client import async_client
 from .models import Account
 from .quotas import record_probe_usage, stale_probe_ids
 
 logger = logging.getLogger("bridge")
 _probe_lock = asyncio.Lock()
+
+# Model whose ``model_stats`` row represents the account's real cost per 1k
+# tokens.  Keep it in sync with the model Codex is configured to run
+# (``~/.codex/config.toml``); the probe falls back to all rows if it is absent.
+PROBE_COST_MODEL = "gpt-6.2-sol"
 
 
 def _render(template: str, account: Account) -> str:
@@ -119,8 +124,9 @@ async def probe_account(account_id, force: bool = False) -> bool:
 
     try:
         timeout = float(settings.BRIDGE.get("PROBE_TIMEOUT_SECONDS", 8))
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.request(method, url, headers=headers)
+        response = await async_client().request(
+            method, url, headers=headers, timeout=timeout
+        )
         response.raise_for_status()
         data = response.json()
     except Exception as exc:  # noqa: BLE001 - surface any probe failure
@@ -138,7 +144,7 @@ async def probe_account(account_id, force: bool = False) -> bool:
     stats = data.get("model_stats") if isinstance(data, dict) else None
     if isinstance(stats, list) and stats:
         target = next(
-            (item for item in stats if item.get("model") == "gpt-6.1-sol"), None
+            (item for item in stats if item.get("model") == PROBE_COST_MODEL), None
         )
         if target and target.get("total_tokens"):
             cost_per_1k = float(target.get("cost") or 0) / float(target["total_tokens"]) * 1000.0

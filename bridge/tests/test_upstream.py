@@ -150,3 +150,63 @@ def test_prepare_codex_body_strips_history_ids():
     prepared = json.loads(prepare_codex_body(body))
     assert "previous_response_id" not in prepared
     assert all("id" not in item for item in prepared["input"])
+
+
+def test_looks_like_encrypted_content_error_matches_upstream_wordings():
+    from bridge.upstream import looks_like_encrypted_content_error
+
+    assert looks_like_encrypted_content_error(
+        "The encrypted content for item amsg_1 could not be verified. "
+        "Reason: encrypted content hydration failed"
+    )
+    assert looks_like_encrypted_content_error(
+        "The upstream could not validate encrypted continuation context."
+    )
+    assert looks_like_encrypted_content_error(
+        "Encrypted content is invalid for this conversation."
+    )
+    assert looks_like_encrypted_content_error('{"code":"invalid_encrypted_content"}')
+    assert not looks_like_encrypted_content_error("model gpt-6.1-sol is not available")
+
+
+def test_strip_encrypted_content_removes_reasoning_and_agent_blobs():
+    from bridge.upstream import strip_encrypted_content
+
+    body = json.dumps(
+        {
+            "model": "gpt-6.1-sol",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "encrypted_content": "opaque-reasoning-blob",
+                    "summary": [],
+                },
+                {
+                    "type": "agent_message",
+                    "id": "amsg_1",
+                    "content": [
+                        {"type": "input_text", "text": "delegated task"},
+                        {"type": "encrypted_content", "encrypted_content": "opaque"},
+                    ],
+                },
+            ],
+        }
+    ).encode()
+    stripped, removed = strip_encrypted_content(body)
+    payload = json.loads(stripped)
+    assert removed == 2  # reasoning item + encrypted content part
+    assert [item.get("type") for item in payload["input"]] == [None, "agent_message"]
+    agent = payload["input"][1]
+    assert agent["content"] == [{"type": "input_text", "text": "delegated task"}]
+    assert "encrypted_content" not in json.dumps(payload)
+
+
+def test_strip_encrypted_content_leaves_clean_payload_untouched():
+    from bridge.upstream import strip_encrypted_content
+
+    body = json.dumps({"model": "gpt-6.1-sol", "input": [{"role": "user", "content": "hi"}]}).encode()
+    stripped, removed = strip_encrypted_content(body)
+    assert removed == 0
+    assert stripped == body

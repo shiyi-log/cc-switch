@@ -14,11 +14,11 @@ from datetime import datetime, timezone as dt_timezone
 from decimal import Decimal
 from pathlib import Path
 
-import httpx
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.utils import timezone
 
+from .http_client import async_client
 from .models import Account, UsageWindow
 
 logger = logging.getLogger("bridge")
@@ -142,10 +142,11 @@ async def refresh_official_quotas(force: bool = False) -> int:
         headers["chatgpt-account-id"] = account_id
     try:
         timeout = float(settings.BRIDGE.get("PROBE_TIMEOUT_SECONDS", 8))
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.get(
-                settings.BRIDGE.get("OFFICIAL_QUOTA_URL"), headers=headers
-            )
+        response = await async_client().get(
+            settings.BRIDGE.get("OFFICIAL_QUOTA_URL"),
+            headers=headers,
+            timeout=timeout,
+        )
         response.raise_for_status()
         data = response.json()
     except Exception as exc:  # noqa: BLE001
