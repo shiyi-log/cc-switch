@@ -19,6 +19,8 @@ TARGET = ipaddress.IPv4Network("3.0.0.0/16")
 REQUEST_GAP = 10
 # 每轮通常包含申请和释放，两个操作都计入每小时的修改额度。
 ALLOCATION_GAP = 180
+ACTIVE_SECONDS = 60 * 60
+PAUSE_SECONDS = 30 * 60
 SUCCESS_STATES = {"Succeeded", "Completed"}
 
 
@@ -105,20 +107,39 @@ class Lightsail:
         print(f"手动释放命令：{shlex.join(release)}", file=sys.stderr)
 
 
+def wait_until(deadline, should_stop):
+    while not should_stop():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        time.sleep(min(remaining, 1))
+    return False
+
+
 def search(aws, attempts, should_stop):
-    for attempt in range(1, attempts + 1):
-        if attempt > 1 and not should_stop():
-            ready_at = aws.last_allocation_at + ALLOCATION_GAP
-            remaining = ready_at - time.monotonic()
-            if remaining > 0:
-                print(f"等待 {remaining:.0f} 秒后再申请。", file=sys.stderr, flush=True)
-            while remaining > 0 and not should_stop():
-                time.sleep(min(remaining, 1))
-                remaining = ready_at - time.monotonic()
-        if should_stop():
+    active_until = time.monotonic() + ACTIVE_SECONDS
+    attempt = 0
+    while attempts is None or attempt < attempts:
+        now = time.monotonic()
+        allocation_ready = aws.last_allocation_at + ALLOCATION_GAP if attempt else now
+        ready_at = max(allocation_ready, aws.next_request_at)
+        if now < ready_at < active_until:
+            print(f"等待 {ready_at - now:.0f} 秒后再申请。", file=sys.stderr, flush=True)
+        if not wait_until(min(ready_at, active_until), should_stop):
             break
+        if time.monotonic() >= active_until:
+            # 已发出的申请和相应清理均已结束，暂停时间从这里开始计算。
+            pause_until = time.monotonic() + PAUSE_SECONDS
+            print("运行满 1 小时，暂停 30 分钟。", file=sys.stderr, flush=True)
+            if not wait_until(pause_until, should_stop):
+                break
+            print("暂停结束，继续查找。", file=sys.stderr, flush=True)
+            active_until = time.monotonic() + ACTIVE_SECONDS
+            continue
+        attempt += 1
         name = f"find-3-0-{uuid.uuid4().hex}"
-        print(f"[{attempt}/{attempts}] 申请 {name}", file=sys.stderr, flush=True)
+        progress = str(attempt) if attempts is None else f"{attempt}/{attempts}"
+        print(f"[{progress}] 申请 {name}", file=sys.stderr, flush=True)
         try:
             aws.change("allocate-static-ip", name)
         except AwsError:
@@ -145,19 +166,22 @@ def search(aws, attempts, should_stop):
     if should_stop():
         print("已停止搜索。", file=sys.stderr)
         return 130
-    print(f"尝试 {attempts} 次，未分配到 {TARGET} 内的地址。", file=sys.stderr)
+    print(f"尝试 {attempt} 次，未分配到 {TARGET} 内的地址。", file=sys.stderr)
     return 1
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=f"在 Lightsail 新加坡区（{REGION}）申请静态 IP，保留首个 3.0.*.*。",
-        epilog=f"所有 AWS 请求（含释放）间隔至少 {REQUEST_GAP} 秒，两次申请间隔至少 {ALLOCATION_GAP} 秒。",
+        epilog=(
+            f"所有 AWS 请求（含释放）间隔至少 {REQUEST_GAP} 秒，两次申请间隔至少 {ALLOCATION_GAP} 秒。"
+            "每运行 1 小时暂停 30 分钟，然后继续查找。"
+        ),
     )
     parser.add_argument("--profile", help="本地 AWS CLI 配置名，默认使用当前凭证")
-    parser.add_argument("--attempts", type=int, default=20, help="最多申请次数（默认 20）")
+    parser.add_argument("--attempts", type=int, help="全程最多申请次数，省略时按周期持续查找")
     args = parser.parse_args()
-    if args.attempts < 1:
+    if args.attempts is not None and args.attempts < 1:
         parser.error("--attempts 必须大于 0")
 
     stopping = False
