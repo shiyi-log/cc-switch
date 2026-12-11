@@ -116,8 +116,9 @@ def wait_until(deadline, should_stop):
     return False
 
 
-def search(aws, attempts, should_stop):
-    active_until = time.monotonic() + ACTIVE_SECONDS
+def search(aws, attempts, should_stop, *, active_until=None):
+    if active_until is None:
+        active_until = time.monotonic() + ACTIVE_SECONDS
     attempt = 0
     while attempts is None or attempt < attempts:
         now = time.monotonic()
@@ -137,7 +138,7 @@ def search(aws, attempts, should_stop):
             active_until = time.monotonic() + ACTIVE_SECONDS
             continue
         attempt += 1
-        name = f"find-3-0-{uuid.uuid4().hex}"
+        name = f"ip30-{uuid.uuid4().hex[:10]}"
         progress = str(attempt) if attempts is None else f"{attempt}/{attempts}"
         print(f"[{progress}] 申请 {name}", file=sys.stderr, flush=True)
         try:
@@ -170,7 +171,7 @@ def search(aws, attempts, should_stop):
     return 1
 
 
-def main():
+def main(*, active_until=None):
     parser = argparse.ArgumentParser(
         description=f"在 Lightsail 新加坡区（{REGION}）申请静态 IP，保留首个 3.0.*.*。",
         epilog=(
@@ -193,7 +194,7 @@ def main():
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     try:
-        return search(Lightsail(args.profile), args.attempts, lambda: stopping)
+        return search(Lightsail(args.profile), args.attempts, lambda: stopping, active_until=active_until)
     except FileNotFoundError:
         print("找不到 aws，请安装 AWS CLI 并确保它位于 PATH。", file=sys.stderr)
     except AwsError as exc:
