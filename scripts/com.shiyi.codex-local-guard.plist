@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>SSL_CERT_FILE</key>
+		<string>/etc/ssl/cert.pem</string>
+		<key>SSL_CERT_DIR</key>
+		<string>/etc/ssl/certs</string>
+	</dict>
+	<key>Label</key>
+	<string>com.shiyi.codex-local-guard</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/Frameworks/Python.framework/Versions/3.13/bin/python3</string>
+		<string>/Users/shiyi/Documents/cc switch/scripts/codex_local_guard.py</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>30</integer>
+	<key>StandardOutPath</key>
+	<string>/Users/shiyi/Documents/cc switch/.run/codex-local-guard.out</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/shiyi/Documents/cc switch/.run/codex-local-guard.err</string>
+	<key>WorkingDirectory</key>
+	<string>/Users/shiyi/Documents/cc switch</string>
+</dict>
+</plist>

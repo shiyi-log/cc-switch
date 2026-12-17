@@ -166,7 +166,34 @@ def test_looks_like_encrypted_content_error_matches_upstream_wordings():
         "Encrypted content is invalid for this conversation."
     )
     assert looks_like_encrypted_content_error('{"code":"invalid_encrypted_content"}')
+    assert looks_like_encrypted_content_error(
+        "stream disconnected before completion: Encrypted function output "
+        "content could not be decrypted or decoded."
+    )
+    assert looks_like_encrypted_content_error(
+        '{"code":"unreadable_encrypted_agent_task"}'
+    )
     assert not looks_like_encrypted_content_error("model gpt-6.1-sol is not available")
+
+
+def test_normalize_codex_reasoning_effort_maps_ultra_to_max():
+    from bridge.upstream import normalize_codex_reasoning_effort
+
+    body = json.dumps(
+        {
+            "model": "gpt-6.3-astra",
+            "reasoning": {"effort": "ultra", "summary": "auto"},
+        }
+    ).encode()
+    normalized = normalize_codex_reasoning_effort(body)
+    payload = json.loads(normalized)
+    assert payload["reasoning"] == {"effort": "max", "summary": "auto"}
+
+    supported = json.dumps(
+        {"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}}
+    ).encode()
+    assert normalize_codex_reasoning_effort(supported) == supported
+    assert normalize_codex_reasoning_effort(b"not json") == b"not json"
 
 
 def test_strip_encrypted_content_removes_reasoning_and_agent_blobs():
@@ -200,6 +227,70 @@ def test_strip_encrypted_content_removes_reasoning_and_agent_blobs():
     assert [item.get("type") for item in payload["input"]] == [None, "agent_message"]
     agent = payload["input"][1]
     assert agent["content"] == [{"type": "input_text", "text": "delegated task"}]
+    assert "encrypted_content" not in json.dumps(payload)
+
+
+def test_strip_encrypted_content_replaces_opaque_compaction_item():
+    from bridge.upstream import OPAQUE_COMPACTION_NOTE, strip_encrypted_content
+
+    body = json.dumps(
+        {
+            "model": "gpt-6.2-sol",
+            "input": [
+                {"type": "message", "role": "developer", "content": "rules"},
+                {
+                    "type": "compaction",
+                    "id": "cmp_1",
+                    "encrypted_content": "opaque-compaction-blob",
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "encrypted_content": "opaque-reasoning-blob",
+                    "summary": [],
+                },
+                {"type": "message", "role": "user", "content": "continue"},
+            ],
+        }
+    ).encode()
+    stripped, removed = strip_encrypted_content(body)
+    payload = json.loads(stripped)
+    assert removed == 2
+    assert [item.get("type") for item in payload["input"]] == [
+        "message",
+        "message",
+        "message",
+    ]
+    assert "compaction" not in json.dumps(payload)
+    assert OPAQUE_COMPACTION_NOTE in json.dumps(payload, ensure_ascii=False)
+    assert "encrypted_content" not in json.dumps(payload)
+
+
+def test_strip_encrypted_content_removes_blob_key_from_plain_content_part():
+    from bridge.upstream import strip_encrypted_content
+
+    body = json.dumps(
+        {
+            "model": "gpt-6.1-sol",
+            "input": [
+                {
+                    "type": "agent_message",
+                    "id": "amsg_1",
+                    "content": [
+                        {"type": "input_text", "text": "envelope"},
+                        {
+                            "type": "input_text",
+                            "text": "task",
+                            "encrypted_content": "opaque",
+                        },
+                    ],
+                }
+            ],
+        }
+    ).encode()
+    stripped, removed = strip_encrypted_content(body)
+    payload = json.loads(stripped)
+    assert removed == 1
     assert "encrypted_content" not in json.dumps(payload)
 
 

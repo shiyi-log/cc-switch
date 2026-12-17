@@ -197,6 +197,11 @@ BRIDGE = {
     # Forward buffered stream bytes after this long instead of waiting for the
     # first content event (reasoning models can be silent for tens of seconds).
     'STREAM_PEEK_SECONDS': float(os.environ.get('BRIDGE_STREAM_PEEK_SECONDS', '2')),
+    # When a request carries upstream-issued encrypted state, hold the stream
+    # until the first content event (bounded by this timeout) so a rejection
+    # that arrives before any output can be retried with the blobs stripped
+    # instead of surfacing to Codex as a broken stream.
+    'ENCRYPTED_HOLD_SECONDS': float(os.environ.get('BRIDGE_ENCRYPTED_HOLD_SECONDS', '20')),
     # Stop failover after this many seconds so a bad pool cannot stall a request.
     'MAX_FAILOVER_SECONDS': float(os.environ.get('BRIDGE_MAX_FAILOVER_SECONDS', '60')),
     # Log per-request bridge timings (X-Bridge-Timing response header is always set).

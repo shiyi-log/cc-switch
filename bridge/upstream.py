@@ -56,6 +56,35 @@ def prepare_codex_body(body: bytes) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
+UNSUPPORTED_CODEX_EFFORTS = {"ultra": "max"}
+
+
+def normalize_codex_reasoning_effort(body: bytes) -> bytes:
+    """Map Codex-only reasoning efforts to what third-party relays accept.
+
+    Official gpt-6.3-astra accepts ``ultra``; the OpenAI-compatible relays in
+    the pool stop at ``max``.  Keeping the client value would make every
+    account reject the request with ``Invalid value: 'ultra'``.
+    """
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body
+    if not isinstance(payload, dict):
+        return body
+    reasoning = payload.get("reasoning")
+    if not isinstance(reasoning, dict):
+        return body
+    effort = reasoning.get("effort")
+    if not isinstance(effort, str):
+        return body
+    mapped = UNSUPPORTED_CODEX_EFFORTS.get(effort)
+    if mapped is None or mapped == effort:
+        return body
+    reasoning["effort"] = mapped
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
 # Codex runs the Responses API with ``store=false`` and carries its hidden
 # reasoning/agent state in ``encrypted_content`` blobs.  Those blobs are bound
 # to the account that produced them, so a conversation routed to a different
@@ -66,7 +95,27 @@ ENCRYPTED_CONTENT_MARKERS = (
     "encrypted_content",
     "encrypted continuation",
     "encrypted reasoning",
+    "encrypted function output",
+    "decrypted or decoded",
+    "could not be decrypted",
+    "unreadable_encrypted_agent_task",
+    "invalid_encrypted_content",
+    "invalid encrypted reasoning",
+    "encrypted_content was not issued",
+    "compaction blob",
+    "could not decode the compaction",
+    "sub-agent task was encrypted",
     "hydration failed",
+)
+
+# Codex compaction entries are opaque provider-bound blobs.  Replaying one
+# without its `encrypted_content` makes the upstream reject the whole request
+# with `Missing required parameter: 'input[N].encrypted_content'`, so replace
+# the entry with a plain marker instead of stripping just the field.
+COMPACTION_ITEM_TYPES = ("compaction", "compaction_summary", "context_compaction")
+OPAQUE_COMPACTION_NOTE = (
+    "[earlier conversation was compacted; the summary is stored in a format "
+    "this model cannot read]"
 )
 
 
@@ -101,6 +150,16 @@ def strip_encrypted_content(body: bytes) -> tuple[bytes, int]:
         if "encrypted" in part_type:
             removed += 1
             return None
+        if "encrypted_content" in part:
+            # Some relays/agents keep the blob on an otherwise plain part.
+            removed += 1
+            part = {
+                key: value
+                for key, value in part.items()
+                if key != "encrypted_content"
+            }
+            if set(part) <= {"type"}:
+                return None
         return part
 
     def clean_item(item):
@@ -114,6 +173,14 @@ def strip_encrypted_content(body: bytes) -> tuple[bytes, int]:
             if item_type == "reasoning":
                 # Nothing left to send without the encrypted payload.
                 return None
+            if item_type in COMPACTION_ITEM_TYPES:
+                # The field is mandatory for compaction entries; keep a plain
+                # marker so the history still tells the model it was compacted.
+                return {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": OPAQUE_COMPACTION_NOTE}],
+                }
             item = {key: value for key, value in item.items() if key != "encrypted_content"}
         content = item.get("content")
         if isinstance(content, list):

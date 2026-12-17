@@ -38,6 +38,7 @@ from .upstream import (
     build_upstream_headers,
     calculate_cost,
     looks_like_encrypted_content_error,
+    normalize_codex_reasoning_effort,
     prepare_codex_body,
     strip_encrypted_content,
     upstream_url,
@@ -589,6 +590,25 @@ async def proxy(request, path: str):
                 session_key,
             )
 
+    # Multi-agent (sub-agent) payloads are encrypted by the provider that
+    # created them; replaying them to another account always fails hydration.
+    # Drop them up front so a conversation keeps working across accounts.
+    if (
+        not encrypted_stripped
+        and b'"agent_message"' in body
+        and b'"encrypted_content"' in body
+    ):
+        body, payload, stripped = _strip_encrypted(payload, body)
+        if stripped:
+            encrypted_stripped = True
+            model = str(payload.get("model") or model)
+            _remember_encrypted_session(session_key)
+            logger.info(
+                "proactively stripped %s encrypted sub-agent payload(s) for session %s",
+                stripped,
+                session_key,
+            )
+
     # Refresh quota sources in the background; routing uses the last known
     # values so a stale balance endpoint can no longer block a request.
     await _refresh_quota_sources()
@@ -688,6 +708,8 @@ async def proxy(request, path: str):
             forward_body = body
             if account.protocol == Account.PROTOCOL_CODEX:
                 forward_body = prepare_codex_body(body)
+            else:
+                forward_body = normalize_codex_reasoning_effort(body)
             send_started = time.monotonic()
             try:
                 response = await _send(account, request, forward_body, path_only)
@@ -742,6 +764,10 @@ async def proxy(request, path: str):
                         wants_stream,
                         timings,
                         first_content_budget=first_content_budget,
+                        hold_for_encrypted=(
+                            not encrypted_stripped
+                            and b'"encrypted_content"' in body
+                        ),
                     )
                 except StreamRejected as exc:
                     last_error_message = str(exc)
@@ -970,6 +996,7 @@ async def _peek_stream(
     response,
     timeout: float | None = None,
     content_deadline: float | None = None,
+    wait_for_content: bool = False,
 ):
     """Buffer briefly to catch immediate failures, then start forwarding.
 
@@ -1029,7 +1056,15 @@ async def _peek_stream(
         total += len(chunk)
         if parser.error_message:
             return buffered, False, True, iterator
-        if parser.first_content_at is not None or total >= 65536:
+        if parser.first_content_at is not None:
+            return buffered, False, False, iterator
+        if wait_for_content:
+            # Hold the stream until real content (or a rejection/end) so an
+            # encrypted-state rejection can still be stripped and retried.
+            if total >= 8 * 1024 * 1024:
+                return buffered, False, True, iterator
+            continue
+        if total >= 65536:
             return buffered, False, False, iterator
 
 
@@ -1145,6 +1180,7 @@ async def _success(
     wants_stream=False,
     timings: dict | None = None,
     first_content_budget: float | None = None,
+    hold_for_encrypted: bool = False,
 ):
     content_type = response.headers.get("content-type", "application/json")
     upstream_is_sse = "text/event-stream" in content_type.lower()
@@ -1216,18 +1252,46 @@ async def _success(
             content_deadline = (
                 asyncio.get_running_loop().time() + float(first_content_budget)
             )
+        # Provider-bound encrypted state is rejected by the upstream that does
+        # not own it, sometimes only as an in-stream ``response.failed`` after
+        # the HTTP 200.  Withhold the stream until the first content event so
+        # that such a rejection can be retried below with the blobs stripped,
+        # instead of reaching Codex as a broken stream ("stream disconnected
+        # before completion").
+        encrypted_hold = hold_for_encrypted and content_deadline is None
+        if encrypted_hold:
+            content_deadline = asyncio.get_running_loop().time() + float(
+                settings.BRIDGE.get("ENCRYPTED_HOLD_SECONDS", 20)
+            )
         buffered, ended, rejected, iterator = await _peek_stream(
-            parser, response, content_deadline=content_deadline
+            parser,
+            response,
+            content_deadline=content_deadline,
+            wait_for_content=encrypted_hold,
         )
         timings.setdefault(
             "peek", round((time.monotonic() - peek_started) * 1000.0, 1)
         )
+        if (
+            encrypted_hold
+            and rejected
+            and not parser.error_message
+            and parser.first_content_at is None
+            and not ended
+        ):
+            # No output yet within the encrypted-state hold window: fail over
+            # with a strip/retry marker so this conversation can continue.
+            await _close(response)
+            raise StreamRejected(
+                "encrypted content hold expired before first content"
+            )
         if (
             content_deadline is not None
             and rejected
             and not parser.error_message
             and parser.first_content_at is None
             and not ended
+            and not encrypted_hold
         ):
             # The channel proved too slow and a clearly faster healthy channel
             # is available: abandon this attempt and let the failover loop pick
@@ -1256,9 +1320,12 @@ async def _success(
         )
         if rejected or incomplete_official or incomplete_third_party:
             await _close(response)
-            raise StreamRejected(
+            reason = (
                 parser.error_message or "upstream stream ended before completion"
             )
+            if encrypted_hold and not parser.error_message:
+                reason = "upstream encrypted content stream ended before output"
+            raise StreamRejected(reason)
 
         async def stream_body():
             try:

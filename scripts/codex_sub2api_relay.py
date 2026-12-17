@@ -10,13 +10,13 @@ to the local sub2api gateway with its ``sk-`` key.
 
 Traffic path::
 
-    ChatGPT.app / codex  --(ChatGPT OAuth)-->  127.0.0.1:15799  --(sk- key)-->  sub2api 127.0.0.1:8080
+    ChatGPT.app / codex  --(ChatGPT OAuth)-->  127.0.0.1:15799  --(sk- key)-->  sub2api 127.0.0.1:18088
 
 Configuration (environment variables, all optional):
 
 ====================  ==========================================  ==========================
 ``CODEX_RELAY_LISTEN`` listen address                             ``127.0.0.1:15799``
-``CODEX_RELAY_UPSTREAM`` sub2api base URL                         ``http://127.0.0.1:8080``
+``CODEX_RELAY_UPSTREAM`` sub2api base URL                         ``http://127.0.0.1:18088``
 ``CODEX_RELAY_KEY``   sub2api API key (overrides file)            –
 ``CODEX_RELAY_KEY_FILE`` file mirroring the key                  ``~/.codex/sub2api_relay_key``
 ``CODEX_RELAY_LOG``   request log (one JSON line per request)     ``~/.codex/sub2api_relay.log``
@@ -306,7 +306,7 @@ def main() -> int:
         print(f"invalid CODEX_RELAY_LISTEN={listen!r}", file=sys.stderr)
         return 2
 
-    upstream = _env("CODEX_RELAY_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
+    upstream = _env("CODEX_RELAY_UPSTREAM", "http://127.0.0.1:18088").rstrip("/")
     key = load_key()
     log_path_text = _env("CODEX_RELAY_LOG", "~/.codex/sub2api_relay.log")
     log_path = Path(log_path_text).expanduser() if log_path_text else None

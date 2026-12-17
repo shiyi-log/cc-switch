@@ -3,14 +3,14 @@
 
 Both modes keep ``~/.codex/auth.json`` (the ChatGPT account login) untouched and
 route model traffic through ``scripts/codex_sub2api_relay.py`` -> local sub2api
-(``127.0.0.1:8080``).
+(``127.0.0.1:18088``).
 
-``custom`` (default, works without access to chatgpt.com)
+``custom`` (offline fallback, works without access to chatgpt.com)
     Codex uses a custom provider pointed at the relay.  The desktop app does not
     call the ChatGPT backend for workspace settings, so sending works offline.
     Sidebar shows the provider name (``custom``); the ChatGPT login is kept.
 
-``official``
+``official`` (current; displays the signed-in account and quota)
     Codex keeps the built-in ``openai`` provider (sidebar shows the signed-in
     account, e.g. 399@163.com) and ``openai_base_url`` points at the relay.  The
     desktop app also calls chatgpt.com for workspace settings/policy; while that

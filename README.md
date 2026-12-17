@@ -2,6 +2,8 @@
 
 基于 Django 6 + [uv](https://docs.astral.sh/uv/) 的 Claude Code 代理桥。它在多个账号与第三方供应商之间路由请求，并**保证每个账号额度的最后 5% 不被消耗**：账号到达保留线后自动切换到下一个账号；官方账号全部到线后切换到第三方供应商；全部不可用才返回 `429`。
 
+> 2026-12-16 起本机已停用该代理桥（`127.0.0.1:8000` 及熔断看门狗不再常驻）：为在桌面端显示自己的 ChatGPT 账号与额度，Codex 使用官方 `openai` provider + `openai_base_url = "http://127.0.0.1:15799/v1"`，登录仍来自 `~/.codex/auth.json`；本地 15799 中继只负责把请求换成 sub2api 的 `sk-` key 并转发到本地 sub2api（`127.0.0.1:18088/v1`），模型请求不走官方额度。`scripts/codex_local_guard.py` 由 LaunchAgent `com.shiyi.codex-local-guard` 每 30 秒检查账号显示模式/中继/本地 sub2api，并在官方 credits 下降或周额度恢复时通知。下面的桥部署与运维内容保留作备用/历史参考。
+
 ## 功能
 
 - 透明代理 Anthropic `POST /v1/messages`，支持 SSE 流式转发与用量解析
@@ -261,8 +263,12 @@ kill "$(cat .run/breaker-watchdog.pid)"                       # 停止看门狗
 
 ### 登录自启（重启后链路自动恢复）
 
-`scripts/boot_chain.sh` 是幂等的链路拉起脚本：桥 → OrbStack → 本地 sub2api → 熔断看门狗，
+`scripts/boot_chain.sh` 是幂等的链路拉起脚本：OrbStack → 本地 sub2api，
 只启动缺失的组件，不会重启健康进程。它由 LaunchAgent `com.shiyi.cc-switch-chain` 在登录时执行。
+
+> 2026-12-16 起不再使用代理桥：`boot_chain.sh` 不再启动桥（`127.0.0.1:8000`）与熔断看门狗，
+> 登录后只保证 OrbStack + 本地 sub2api（`127.0.0.1:18088`）；显示账号用的 15799 中继和 Codex 守护各有
+> 独立 LaunchAgent。「CC Switch Bridge」已移出故障转移队列。桥相关脚本和 `.run` 日志保留，但不再常驻。
 
 > 2026-11-11 事故：机器 11:35 重启后，桥 / 本地 sub2api / 看门狗都没有自动起来（CC Switch 会自启，
 > 但它的 codex 代理路由只指向「CC Switch Bridge」）——连续 4 次连不上 `127.0.0.1:8000` 后熔断，
@@ -309,23 +315,32 @@ nohup .venv/bin/python scripts/keep_codex_official.py >> .run/codex-config-watch
 
 目标：ChatGPT 桌面端（Codex）保持**自己的 ChatGPT 账号登录**，但模型请求实际走**本地 sub2api**（账号池/第三方渠道）。
 
+> 2026-12-16：为在桌面端显示自己的 ChatGPT 账号与额度，15799 中继保持启用，Codex 使用 `official` 模式
+> （默认 `openai` provider + `openai_base_url = "http://127.0.0.1:15799/v1"`）；`auth.json` 登录保留。
+> 请求经中继换成 sub2api 的 `sk-` key 后转发到本地 sub2api `127.0.0.1:18088`，模型请求不走官方额度。
+> 在 CC Switch 里重新切换/应用 Codex provider 可能把 config.toml 改回 custom 直连、丢掉账号显示；守护会提示。
+>
+> 本地 sub2api 的 OpenAI 账号池不支持 `gpt-6-luna`（上游会返回 `model_not_found`）；请使用
+> `gpt-6.3-astra`、`gpt-5.6-sol` 等可用模型。周额度耗尽时官方登录仍可能把桌面端切到 Luna Reserve；
+> 若出现相关失败请在模型菜单里选可用模型，或等官方额度恢复（守护会通知）。
+
 链路由两部分组成：
 
 ```text
-ChatGPT.app / codex  --(ChatGPT OAuth 或占位 token)-->  127.0.0.1:15799  --(sk- key)-->  sub2api 127.0.0.1:8080
+ChatGPT.app / codex  --(ChatGPT OAuth 或占位 token)-->  127.0.0.1:15799  --(sk- key)-->  sub2api 127.0.0.1:18088
                         scripts/codex_sub2api_relay.py                  sub2api 账号池
 ```
 
 - `scripts/codex_sub2api_relay.py`：本机回环中继。它丢弃 Codex 带来的 ChatGPT 凭据，换成 sub2api 的 `sk-` key
-  后转发（流式 SSE 原样透传）。密钥读 `~/.codex/sub2api_relay_key`（0600），上游默认 `http://127.0.0.1:8080`。
+  后转发（流式 SSE 原样透传）。密钥读 `~/.codex/sub2api_relay_key`（0600），上游默认 `http://127.0.0.1:18088`。
   通过 LaunchAgent `com.shiyi.codex-sub2api-relay` 常驻（`launchctl print gui/$(id -u)/com.shiyi.codex-sub2api-relay`）。
 - `scripts/codex_account_mode.py`：在两种 Codex 配置间切换（`status` / `custom` / `official`），两种模式都保留
   `~/.codex/auth.json` 的账号登录与中继路由：
 
 | 模式 | `~/.codex/config.toml` 形态 | 桌面端左下角 | 说明 |
 | --- | --- | --- | --- |
-| `custom`（默认） | `model_provider = "custom"` → `[model_providers.custom] base_url = "http://127.0.0.1:15799/v1"` | 显示 provider 名 `custom` | 不依赖 chatgpt.com，离线可用，发送不会被 workspace 策略拦截 |
-| `official` | 默认 `openai` provider + `openai_base_url = "http://127.0.0.1:15799/v1"` | 显示账号（如 399@163.com） | 桌面端还会请求 `chatgpt.com` 的 workspace settings/policy；该域名不可达时会显示 “Couldn't load workspace settings” 并禁止发送 |
+| `custom` | `model_provider = "custom"` → `[model_providers.custom] base_url = "http://127.0.0.1:15799/v1"` | 显示 provider 名 `custom` | 不依赖 chatgpt.com，离线可用，发送不会被 workspace 策略拦截 |
+| `official`（当前） | 默认 `openai` provider + `openai_base_url = "http://127.0.0.1:15799/v1"` | 显示账号（如 399@163.com） | 桌面端还会请求 `chatgpt.com` 的 workspace settings/policy；该域名不可达时会显示 “Couldn't load workspace settings” 并禁止发送 |
 
 ```bash
 .venv/bin/python scripts/codex_account_mode.py status
@@ -337,9 +352,15 @@ ChatGPT.app / codex  --(ChatGPT OAuth 或占位 token)-->  127.0.0.1:15799  --(s
 
 - sub2api 只认 `sk-` key，不认 ChatGPT OAuth，所以「桌面端显示自己的账号」与「流量走 sub2api」必须靠中继解耦；
   `official` 模式能否发送取决于 `chatgpt.com` 是否可达（VPN/tunnel 正常时可用）。
-- CC Switch 里切换 provider 会重写 `~/.codex/config.toml`，切换后重新执行 `codex_account_mode.py` 即可；
+- CC Switch 里切换 provider 会重写 `~/.codex/config.toml`，切换后重新执行
+  `codex_account_mode.py official`（显示账号）并重启 ChatGPT；守护会在模式漂移时提示。
   CC Switch 的「本地中转」provider key 也已同步为 sub2api 的同一把 key。
 - 桌面端左下角的账号显示由 provider 决定：`custom` 模式显示 provider 名，但 `auth.json` 里的 ChatGPT 登录态仍然有效。
+
+> 端口说明（2026-12-15）：本地 sub2api 网关现在只绑定 `127.0.0.1:18088`。
+> 宿主机的 `:8080` 会被 OrbStack Linux 机器 `shop-release-roundtrip-20261129` 的 nginx 抢先占用，
+> Docker 的 `8080:8080` 映射会被遮住：`/v1/models` 拿到管理页 HTML，POST 返回 405，大请求体返回 413。
+> 不要再把本地 sub2api 改回宿主 `:8080`；管理页和 API 都从 `http://127.0.0.1:18088` 访问。
 
 ## 生产部署
 
