@@ -1,0 +1,26 @@
+name: Shared runner verification
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify shared Linux ARM64 runner
+    if: >-
+      github.repository_owner == 'shiyi-work' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      github.actor == 'shiyi-log'
+    runs-on: [self-hosted, Linux, ARM64, local, docker-in-docker]
+    timeout-minutes: 5
+    steps:
+      - name: Verify runner and Docker
+        run: |
+          set -eu
+          test "$RUNNER_NAME" = "shiyi-work-mac-arm64"
+          test "$RUNNER_OS" = "Linux"
+          test "$RUNNER_ARCH" = "ARM64"
+          docker version
