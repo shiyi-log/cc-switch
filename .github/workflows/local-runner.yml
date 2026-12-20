@@ -12,7 +12,7 @@ jobs:
     if: >-
       github.repository_owner == 'shiyi-work' &&
       github.event_name == 'workflow_dispatch' &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      github.ref_name == github.event.repository.default_branch &&
       github.actor == 'shiyi-log'
     runs-on: [self-hosted, Linux, X64, cloud, lightsail]
     timeout-minutes: 5
