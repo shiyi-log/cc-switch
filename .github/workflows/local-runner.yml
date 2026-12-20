@@ -1,4 +1,4 @@
-name: Shared runner verification
+name: Shared cloud x64 runner verification
 
 on:
   workflow_dispatch:
@@ -8,19 +8,18 @@ permissions:
 
 jobs:
   verify:
-    name: Verify shared Linux ARM64 runner
+    name: Verify shared Linux x64 runner
     if: >-
       github.repository_owner == 'shiyi-work' &&
       github.event_name == 'workflow_dispatch' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
       github.actor == 'shiyi-log'
-    runs-on: [self-hosted, Linux, ARM64, local, docker-in-docker]
+    runs-on: [self-hosted, Linux, X64, cloud, lightsail]
     timeout-minutes: 5
     steps:
-      - name: Verify runner and Docker
+      - name: Verify runner identity
         run: |
           set -eu
-          test "$RUNNER_NAME" = "shiyi-work-mac-arm64"
+          printf 'runner=%s os=%s arch=%s\n' "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH"
           test "$RUNNER_OS" = "Linux"
-          test "$RUNNER_ARCH" = "ARM64"
-          docker version
+          test "$RUNNER_ARCH" = "X64"
