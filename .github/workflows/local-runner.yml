@@ -1,7 +1,6 @@
 name: Shared runner verification
 
 on:
-  push:
   workflow_dispatch:
 
 permissions:
@@ -12,6 +11,7 @@ jobs:
     name: Verify shared Linux ARM64 runner
     if: >-
       github.repository_owner == 'shiyi-work' &&
+      github.event_name == 'workflow_dispatch' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
       github.actor == 'shiyi-log'
     runs-on: [self-hosted, Linux, ARM64, local, docker-in-docker]
